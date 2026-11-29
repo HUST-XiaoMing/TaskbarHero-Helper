@@ -47,17 +47,25 @@ function validStage(stage) {
     Number.isFinite(stage.waves) && stage.waves > 0;
 }
 
-// Least squares on total HP and wave count, with no intercept.
+// Nonnegative least squares on total HP and wave count, with no intercept.
 function wikiModel(anchors) {
   if (!Array.isArray(anchors) || anchors.length < 2) return null;
   const used = new Set();
-  let hpSquared = 0, hpWaves = 0, wavesSquared = 0, hpSeconds = 0, waveSeconds = 0;
   for (const anchor of anchors) {
     const { stage, seconds } = anchor || {};
     if (!validStage(stage) || !Number.isFinite(seconds) || seconds <= 0 ||
         !stage.key || used.has(stage.key)) return null;
     used.add(stage.key);
-    const { hpEstimate: hp, waves } = stage;
+  }
+  // Keep the solve independent of the unit used for HP and of large raw totals.
+  const hpScale = Math.max(...anchors.map(a => a.stage.hpEstimate));
+  const waveScale = Math.max(...anchors.map(a => a.stage.waves));
+  const timeScale = Math.max(...anchors.map(a => a.seconds));
+  const samples = anchors.map(a => ({
+    hp:a.stage.hpEstimate / hpScale, waves:a.stage.waves / waveScale, seconds:a.seconds / timeScale
+  }));
+  let hpSquared = 0, hpWaves = 0, wavesSquared = 0, hpSeconds = 0, waveSeconds = 0;
+  for (const {hp,waves,seconds} of samples) {
     hpSquared += hp * hp;
     hpWaves += hp * waves;
     wavesSquared += waves * waves;
@@ -66,15 +74,22 @@ function wikiModel(anchors) {
   }
 
   const determinant = hpSquared * wavesSquared - hpWaves * hpWaves;
-  if (Math.abs(determinant) < 0.001) return null;
-  let perHp = (hpSeconds * wavesSquared - waveSeconds * hpWaves) / determinant;
-  let perWave = (hpSquared * waveSeconds - hpWaves * hpSeconds) / determinant;
-  if (perWave < 0) {
-    perWave = 0;
-    perHp = hpSeconds / hpSquared;
-  }
-  if (!Number.isFinite(perWave) || !Number.isFinite(perHp) || perHp <= 0) return null;
-  return stage => validStage(stage) ? Math.max(1, perHp * stage.hpEstimate + perWave * stage.waves) : null;
+  // Collinear observations cannot distinguish damage time from wave overhead.
+  if (determinant <= 1e-10 * hpSquared * wavesSquared) return null;
+  const candidates = [
+    {hp:hpSeconds / hpSquared, waves:0},
+    {hp:0, waves:waveSeconds / wavesSquared},
+    {
+      hp:(hpSeconds * wavesSquared - waveSeconds * hpWaves) / determinant,
+      waves:(hpSquared * waveSeconds - hpWaves * hpSeconds) / determinant
+    }
+  ].filter(c => Number.isFinite(c.hp) && Number.isFinite(c.waves) && c.hp >= 0 && c.waves >= 0);
+  const error = c => samples.reduce((total,s) => total + (c.hp * s.hp + c.waves * s.waves - s.seconds) ** 2,0);
+  candidates.sort((a,b) => error(a) - error(b));
+  const fit = candidates[0];
+  if (!fit) return null;
+  return stage => validStage(stage) ? Math.max(1, timeScale *
+    (fit.hp * (stage.hpEstimate / hpScale) + fit.waves * (stage.waves / waveScale))) : null;
 }
 
 module.exports = { penalty, gamePenaltyV132, wikiModel };

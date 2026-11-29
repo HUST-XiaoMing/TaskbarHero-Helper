@@ -7,19 +7,29 @@ const finite = Number.isFinite;
 
 function accountBonuses(loadout, data) {
   const totals = {};
+  const runes = [];
+  let runesKnown = Array.isArray(loadout.runes);
   let incomplete = !Array.isArray(loadout.runes) || !Array.isArray(loadout.unlockedPetKeys);
   const add = entry => {
     if (entry && finite(entry.value)) totals[entry.stat] = (totals[entry.stat] || 0) + entry.value;
     else incomplete = true;
   };
   for (const rune of loadout.runes || []) {
-    const levels = data.runes?.[rune.key]?.levels;
+    const definition = data.runes?.[rune.key];
+    const levels = definition?.levels;
     if (!levels || !Number.isInteger(rune.level) || rune.level < 1) {
       incomplete = true;
+      runesKnown = false;
+      runes.push({...rune, name:definition?.name || '符文 #' + rune.key, known:false});
       continue;
     }
     const learned = Object.keys(levels).filter(level => Number(level) >= 1 && Number(level) <= rune.level);
-    if (learned.length !== rune.level) incomplete = true;
+    const known = learned.length === rune.level && learned.every(level =>
+      typeof levels[level]?.stat === 'string' && finite(levels[level]?.value));
+    if (!known) { incomplete = true; runesKnown = false; }
+    const reduction = learned.reduce((sum,level) => sum +
+      (levels[level]?.stat === 'WaveCountReduction' && finite(levels[level]?.value) ? levels[level].value : 0),0);
+    runes.push({...rune, name:definition.name || '符文 #' + rune.key, known, waveCountReduction:reduction});
     for (const level of learned) add(levels[level]);
   }
   // Pet ownership and the currently displayed pet are separate save fields.
@@ -31,10 +41,11 @@ function accountBonuses(loadout, data) {
       else if (/Exp|Gold/.test(entry.stat)) incomplete = true;
     }
   }
-  // These account modifiers change encounter counts. Do not present the base-wave
-  // expectation as a complete account prediction in a build where they are active.
-  if (totals.WaveCountReduction || totals.WaveMonsterAmount) incomplete = true;
-  return {totals,incomplete};
+  // Whole-run saves verify one fewer ordinary wave per learned reduction point.
+  // Other encounter-count modifiers still need an observed runtime comparison.
+  const reduction = totals.WaveCountReduction || 0;
+  if (!Number.isInteger(reduction) || reduction < 0 || totals.WaveMonsterAmount) incomplete = true;
+  return {totals,incomplete,runes,runesKnown};
 }
 
 function readModifiers(hero, data) {
@@ -79,7 +90,7 @@ function statValue(stats, stat, base, flatDivisor) {
 function summarizeGear(now, heroKey, data) {
   const hero = now?.party?.find(h => String(h.key) === String(heroKey));
   if (now?.version !== '1.3.2' || data?.gameVersion !== now.version || !Array.isArray(hero?.equipment) || !now.loadout) {
-    return {modeled:false, incomplete:true, goldIncomplete:true, equippedCount:0, heroKey};
+    return {modeled:false, incomplete:true, goldIncomplete:true, equippedCount:0, heroKey, runesKnown:false, runes:[]};
   }
   const owned = readModifiers(hero,data);
   const account = accountBonuses(now.loadout,data);
@@ -98,6 +109,8 @@ function summarizeGear(now, heroKey, data) {
   return {
     modeled:true, heroKey:hero.key, equippedCount:owned.count, incomplete:owned.incomplete || account.incomplete,
     goldIncomplete:teamGoldUnknown || account.incomplete,
+    runes:account.runes, runesKnown:account.runesKnown,
+    waveCountReduction:totals.WaveCountReduction || 0, waveMonsterAmount:totals.WaveMonsterAmount || 0,
     xpPermille:Number(((heroFactor - 1) * 1000).toFixed(6)), xpFlat,
     accountXpPermille, accountGoldPermille, xpMultiplier:Math.max(1, heroFactor + accountXpPermille / 1000),
     goldMultiplier:1 + Math.max(0,accountGoldPermille) / 1000,
@@ -114,7 +127,9 @@ function killExperience(monster, level, boss, expFactor, gear) {
 }
 
 function killReward(monster, level, boss, expFactor, gear) {
-  const baseGold = Math.floor(monster.RewardGold * level.MonsterGoldMultiplier * (boss?.BossGoldMultiplier ?? 1000) / 1000000);
+  // The game truncates the level-scaled award before applying the boss multiplier.
+  const levelGold = Math.floor(monster.RewardGold * level.MonsterGoldMultiplier / 1000);
+  const baseGold = Math.floor(levelGold * (boss?.BossGoldMultiplier ?? 1000) / 1000);
   return {
     xp:killExperience(monster, level, boss, expFactor, gear),
     // Account gold (0xB670A0) uses integer percentage arithmetic before flat awards.
@@ -123,7 +138,43 @@ function killReward(monster, level, boss, expFactor, gear) {
   };
 }
 
+function effectiveStage(stage, gear, stageData) {
+  if (!stage) return stage;
+  const baseWaves = stage.baseWaves ?? stage.waves;
+  const reduction = gear?.waveCountReduction ?? 0;
+  const extra = gear?.waveMonsterAmount ?? 0;
+  const unknownRunes = gear?.modeled && gear.runesKnown === false;
+  const result = {...stage, baseWaves, encountersKnown:true};
+  if (!unknownRunes && !reduction && !extra && stage.waves === baseWaves) return result;
+  if (unknownRunes || stage.type !== 'NORMAL' || !Number.isInteger(reduction) || reduction < 0 || reduction >= baseWaves ||
+      extra !== 0 || stageData?.gameVersion !== '1.3.2') {
+    return {...result, encountersKnown:false, enemyCountEstimate:null, xpEstimate:null, goldEstimate:null, hpEstimate:null};
+  }
+  const level = stageData.levelMultipliers?.[stage.level];
+  const boss = stageData.monsters?.[stage.bossKey];
+  const weights = Object.entries(stage.mobWeights || {});
+  const totalWeight = weights.reduce((sum,entry) => sum + entry[1],0);
+  if (!level || !boss || !totalWeight) {
+    return {...result, encountersKnown:false, enemyCountEstimate:null, xpEstimate:null, goldEstimate:null, hpEstimate:null};
+  }
+  result.waves = baseWaves - reduction;
+  result.enemyCountEstimate = result.waves * stage.monstersPerWave;
+  // Keep the historical HP unit used by the calibrated time model. Only the
+  // effective wave count changes here, and missing monster weights stay in the pool.
+  const metrics = [
+    ['xpEstimate','RewardExp','MonsterExpMultiplier','BossExpMultiplier',1000],
+    ['goldEstimate','RewardGold','MonsterGoldMultiplier','BossGoldMultiplier',1000],
+    ['hpEstimate','MaxLife','MonsterHpMultiplier','BossHpMultiplier',100]
+  ];
+  for (const [name,stat,multiplier,bossMultiplier,scale] of metrics) {
+    const average = weights.reduce((sum,[key,weight]) => sum + (stageData.monsters[key]?.[stat] || 0) * weight,0) / totalWeight;
+    result[name] = (result.enemyCountEstimate * average + boss[stat] * stage.bossMultipliers[bossMultiplier] / 1000) * level[multiplier] / scale;
+  }
+  return result;
+}
+
 function applyGear(stage, expFactor, gear, stageData) {
+  stage = effectiveStage(stage,gear,stageData);
   const base = {xpPerClear:finite(stage?.xpEstimate) && finite(expFactor) ? stage.xpEstimate * expFactor : null,
     goldPerClear:stage?.goldEstimate ?? null, modeled:false};
   if (!gear?.modeled || !finite(expFactor) || stageData?.gameVersion !== '1.3.2' || stage?.type !== 'NORMAL') return base;
@@ -145,4 +196,4 @@ function applyGear(stage, expFactor, gear, stageData) {
   return {xpPerClear:xp, goldPerClear:gold, modeled:true};
 }
 
-module.exports = {summarizeGear, applyGear, killExperience};
+module.exports = {summarizeGear, applyGear, killExperience, effectiveStage};

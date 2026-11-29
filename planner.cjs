@@ -7,8 +7,9 @@ const { findGameInstall } = require('./game-install.cjs');
 const { defaultSavePath, readSave, fingerprint } = require('./save-reader.cjs');
 const { penalty, gamePenaltyV132, wikiModel } = require('./wiki-model.cjs');
 const { equippedRows } = require('./equipment-details.cjs');
-const { summarizeGear, applyGear, killExperience } = require('./gear-model.cjs');
+const { summarizeGear, applyGear, killExperience, effectiveStage } = require('./gear-model.cjs');
 const { petPlan } = require('./pet-planner.cjs');
+const {isPlague,readLiveRuns,plaguePlan} = require('./plague-planner.cjs');
 const installDir = findGameInstall();
 const dataIssues = new Set();
 
@@ -60,6 +61,7 @@ function loadLocalCatalog(fileName, extractor, label, valid) {
 const localData = loadLocalCatalog('game-stages.json', 'extract_stages.py', '关卡表',
   d => d.stageCatalogSchema === 2 && Array.isArray(d.stages) && d.stages.length);
 const gearData = loadLocalCatalog('game-gear.json', 'extract_gear.py', '装备和宠物表', d => d.petUnlockSchema === 1);
+const plagueData = loadLocalCatalog('game-plague.json','extract_plague.py','瘟疫掉落表',d=>d.plagueCatalogSchema===1&&Array.isArray(d.stages));
 const localStages = new Map((localData?.stages || []).map(s => [String(s.key), {
   ...s, key:String(s.key), name:s.name || ('关卡 ' + s.key),
   difficultyLabel:s.difficultyLabel || s.difficulty,
@@ -74,6 +76,7 @@ const stateFile = path.join(stateDir, 'history.json');
 const finite = Number.isFinite;
 const route = (key, map) => {
   const s = map.get(String(key));
+  if(s?.type==='PLAGUE')return s.difficultyLabel+'瘟疫之地 · 强度 '+s.no;
   return s ? s.difficultyLabel + ' ' + s.label + ' · ' + s.name : '关卡 ' + key;
 };
 const heroName = (key, version) => (localData?.gameVersion === version && localData?.heroNames?.[key]) || ('英雄 ' + key);
@@ -127,9 +130,10 @@ function interval(a, b) {
     const prev = a.party.find(h => h.key === hero.key);
     if (prev && prev.level === hero.level) xp[hero.key] = delta(prev.exp, hero.exp);
   }
-  const stage = catalog(b.version).get(String(b.stageKey));
+  const stage = effectiveStage(catalog(b.version).get(String(b.stageKey)),
+    summarizeGear(b,b.party[0]?.key,gearData),localData);
   let progress = null;
-  if (stage && finite(a.stageWave) && finite(b.stageWave) &&
+  if (stage?.encountersKnown && stage.waves > 0 && finite(a.stageWave) && finite(b.stageWave) &&
       Math.max(a.stageWave, b.stageWave) <= stage.waves && b.stageFails === a.stageFails) {
     const change = runs + (b.stageWave - a.stageWave) / stage.waves;
     if (change > 0) progress = change;
@@ -145,7 +149,13 @@ function interval(a, b) {
     }
   }
   return { account: b.accountId, build: b.buildId, version: b.version, petPool:petPool(b), key: b.stageKey, dt, xp, kills,
-    gold: delta(a.goldEarned, b.goldEarned), runs, fails:delta(a.stageFails, b.stageFails), progress, at: Date.parse(b.savedAt) };
+    plagueBoxes: a.plague?.boxesObtained && b.plague?.boxesObtained ? Object.fromEntries([0,1,2].map(key =>
+      [key,delta(a.plague.boxesObtained[key] ?? 0,b.plague.boxesObtained[key] ?? 0)])) : null,
+    plagueOpened: a.plague?.boxesOpened && b.plague?.boxesOpened ? Object.fromEntries([0,1,2].map(key =>
+      [key,delta(a.plague.boxesOpened[key] ?? 0,b.plague.boxesOpened[key] ?? 0)])) : null,
+    gold: delta(a.goldEarned, b.goldEarned), combatGold:delta(a.goldSource1,b.goldSource1),
+    progressWaves:stage?.encountersKnown ? stage.waves : null,
+    runs, fails:delta(a.stageFails, b.stageFails), progress, at: Date.parse(b.savedAt) };
 }
 
 function ingest(state, snap) {
@@ -161,6 +171,7 @@ function ingest(state, snap) {
   if (previous && previous.accountId === snap.accountId && snap.playSeconds < previous.playSeconds) {
     state.samples = state.samples.filter(s => s.account !== snap.accountId);
     state.laps = state.laps.filter(s => s.account !== snap.accountId);
+    state.plagueSamples = (state.plagueSamples || []).filter(s => s.account !== snap.accountId);
   }
   const sample = interval(previous, snap);
   if (!sample) state.boundary = null;
@@ -192,10 +203,26 @@ function collect() {
     const live = defaultSavePath();
     const stat = fs.statSync(live);
     const stamp = stat.mtimeMs + '/' + stat.size;
-    if (stamp === state.liveStamp && state.petSchema === 1 && petPool(state.current) !== null &&
+    if (stamp === state.liveStamp && state.petSchema === 1 && state.plagueSchema === 1 && petPool(state.current) !== null &&
+        Object.hasOwn(state.current,'plague') &&
         Object.hasOwn(state.current,'storedItemQuantities') && Object.hasOwn(state.current,'monsterKills') &&
         state.current.party.every(h => Array.isArray(h.equipment))) return state;
     const latest = readSave(live);
+    if(state.plagueSchema!==1) {
+      const snapshots=[];
+      for(let i=1;i<=5;i++) {
+        try {const s=readSave(path.join(path.dirname(live),'SaveFile_Live_'+i+'.es3.bak'));
+          if(s.accountId===latest.accountId&&s.playSeconds<=latest.playSeconds)snapshots.push(s);
+        }catch{}
+      }
+      snapshots.push(latest);snapshots.sort((a,b)=>Date.parse(a.savedAt)-Date.parse(b.savedAt));
+      state.plagueSamples=[];
+      for(let i=1;i<snapshots.length;i++) {
+        const sample=interval(snapshots[i-1],snapshots[i]);
+        if(sample&&isPlague(sample.key)&&sample.plagueBoxes)state.plagueSamples.push(sample);
+      }
+      state.plagueSchema=1;
+    }
     if (state.petSchema !== 1 || state.current?.accountId !== latest.accountId) {
       recoverPetHistory(state,latest,path.dirname(live));
       state.petSchema = 1;
@@ -229,28 +256,36 @@ function collect() {
 
 function byRoute(state, hero) {
   const now = state.current;
+  const gear = summarizeGear(now,hero.key,gearData);
   const pool = petPool(now);
   const matching = s => s.account === now.accountId && s.build === now.buildId && s.version === now.version &&
     (s.petPool ?? null) === pool;
   const groups = new Map();
   for (const s of state.samples.filter(matching)) {
     const key = String(s.key);
-    const g = groups.get(key) || {key, dt: 0, xp: 0, xpTime: 0, gold: 0, goldTime: 0, runs: 0,
+    const g = groups.get(key) || {key, dt: 0, xp: 0, xpTime: 0, xpRuns:0, gold: 0, goldTime: 0, goldRuns:0, runs: 0,
       progress: 0, progressTime: 0, lapRuns: 0, lapTime: 0, single:[], clean:[], fails:0, allFailsKnown:true,
-      kills:{}, killSeconds:0, killRuns:0};
+      kills:{}, killSeconds:0, killRuns:0, killFails:0};
     groups.set(key, g);
     g.dt += s.dt;
     g.runs += s.runs;
     if (s.kills) {
       g.killSeconds += s.dt;
       g.killRuns += s.runs;
+      if (finite(s.fails)) g.killFails += s.fails;
       for (const [id,n] of Object.entries(s.kills)) g.kills[id] = (g.kills[id] || 0) + n;
     }
     if (finite(s.fails)) g.fails += s.fails;
     else g.allFailsKnown = false;
-    if (finite(s.xp[hero.key])) { g.xp += s.xp[hero.key]; g.xpTime += s.dt; }
-    if (finite(s.gold)) { g.gold += s.gold; g.goldTime += s.dt; }
-    if (finite(s.progress)) { g.progress += s.progress; g.progressTime += s.dt; }
+    if (finite(s.xp[hero.key])) { g.xp += s.xp[hero.key]; g.xpTime += s.dt; g.xpRuns += s.runs; }
+    if (finite(s.combatGold)) { g.gold += s.combatGold; g.goldTime += s.dt; g.goldRuns += s.runs; }
+    const raw = catalog(now.version).get(key);
+    const adjusted = effectiveStage(raw,gear,localData);
+    const expectedWaves = s.progressWaves ?? raw?.waves;
+    if (finite(s.progress) && adjusted?.encountersKnown && expectedWaves === adjusted.waves) {
+      g.progress += s.progress;
+      g.progressTime += s.dt;
+    }
   }
   for (const s of state.laps.filter(matching)) {
     const g = groups.get(String(s.key));
@@ -273,48 +308,59 @@ function byRoute(state, hero) {
       const middle = Math.floor(singles.length / 2);
       seconds = singles.length % 2 ? singles[middle] : (singles[middle-1] + singles[middle]) / 2;
     }
+    const cleanSeconds = seconds;
+    // A clean lap estimates combat speed. Actual failures and recovery still cost farm time.
+    if (g.fails > 0)
+      seconds = g.runs > 0 ? Math.max(cleanSeconds || 0, exact ? g.lapTime / g.lapRuns : 0, g.dt / g.runs) : null;
     return {key:g.key, route:route(g.key, catalog(now.version)), runs:g.runs, seconds, exact, robust, sampledSeconds:g.dt,
+      cleanSeconds, xpRuns:g.xpRuns, goldRuns:g.goldRuns,
       fails:g.allFailsKnown ? g.fails : null, knownFails:g.fails, xpSeconds:g.xpTime, goldSeconds:g.goldTime,
-      kills:g.kills, killSeconds:g.killSeconds, killRuns:g.killRuns,
+      kills:g.kills, killSeconds:g.killSeconds, killRuns:g.killRuns, killFails:g.killFails,
       xp: g.xpTime > 0 ? 3600 * g.xp / g.xpTime : null,
       gold: g.goldTime > 0 ? 3600 * g.gold / g.goldTime : null,
-      basis: '采样 ' + (g.dt / 60).toFixed(1) + ' 分' + (seconds ? (robust ? ' · 整轮中位' : exact ? ' · 整轮' : ' · 波次折算') : '')};
+      basis: '采样 ' + (g.dt / 60).toFixed(1) + ' 分' +
+        (seconds ? (g.fails > 0 ? ' · 含失败采样均摊' : robust ? ' · 整轮中位' : exact ? ' · 整轮' : ' · 波次折算') : '')};
   });
 }
 
 function project(observed, now, hero, gear = summarizeGear(now, hero.key, gearData), includeUncleared = false) {
-  const map = catalog(now.version);
+  const rawMap = catalog(now.version);
+  const map = new Map([...rawMap].map(([key,stage]) => [key,effectiveStage(stage,gear,localData)]));
   if (!map.size) return {rows:[], note:''};
   const timed = observed.filter(r => {
     const stage = map.get(r.key);
     return r.seconds > 0 && stage?.type === 'NORMAL' && stage.hpEstimate > 0 && stage.waves > 0;
   });
   if (!timed.length) return {rows:[], note:'保持同一配置刷完一关，等待游戏自动保存后即可建立时间基准。'};
-  const strong = timed.filter(r => r.robust);
-  const anchors = (strong.length ? strong : timed).map(r => ({stage:map.get(r.key), seconds:r.seconds}));
+  const calibration = timed.filter(r => !r.knownFails);
+  const strong = calibration.filter(r => r.robust);
+  const anchors = (strong.length ? strong : calibration).map(r => ({stage:map.get(r.key), seconds:r.cleanSeconds ?? r.seconds}));
   const fit = wikiModel(anchors);
   // With one point a nonnegative HP + waves model admits a range. Use its slow endpoint.
-  const base = anchors.reduce((x, y) => x.stage.hpEstimate > y.stage.hpEstimate ? x : y);
-  const upper = s => Math.max(1, base.seconds * Math.max(s.hpEstimate / base.stage.hpEstimate, s.waves / base.stage.waves));
+  const base = anchors.reduce((x, y) => !x || x.stage.hpEstimate < y.stage.hpEstimate ? y : x, null);
+  const upper = s => base ? Math.max(1, base.seconds * Math.max(s.hpEstimate / base.stage.hpEstimate, s.waves / base.stage.waves)) : null;
   const rows = [...map.values()].filter(s => s.type === 'NORMAL' && (includeUncleared || now.allStageCounters[s.key] > 0) &&
     [s.xpEstimate,s.goldEstimate,s.hpEstimate,s.waves].every(v => finite(v) && v > 0)).map(s => {
     const obs = timed.find(r => r.key === s.key);
     const seconds = obs?.seconds ?? (fit ? fit(s) : upper(s));
     const expFactor = now.version === '1.3.2' ? gamePenaltyV132(hero.level, s.level) : penalty(hero.level, s.level);
-    const reward = applyGear(s,expFactor,gear,map === localStages ? localData : null);
+    const reward = applyGear(s,expFactor,gear,rawMap === localStages ? localData : null);
     const missing = s.estimateQuality === 'missing-monster';
     return {route:route(s.key,map), key:s.key, seconds, runs:obs?.runs ?? null,expFactor,
-      xp: 3600 * reward.xpPerClear / seconds,
-      gold: 3600 * reward.goldPerClear / seconds,
-      basis: (obs ? (obs.robust ? '整轮中位' : obs.exact ? '整轮计时' : '波次折算') : fit ? anchors.length + ' 关拟合' : '单点保守推算') +
+      xp: seconds > 0 && finite(reward.xpPerClear) ? 3600 * reward.xpPerClear / seconds : null,
+      gold: seconds > 0 && finite(reward.goldPerClear) ? 3600 * reward.goldPerClear / seconds : null,
+      basis: (obs ? (obs.knownFails > 0 ? '含失败采样均摊' : obs.robust ? '整轮中位' : obs.exact ? '整轮计时' : '波次折算') :
+        fit ? anchors.length + ' 关拟合' : base ? '单点保守推算' : '等待稳定通关计时') +
+        (s.baseWaves !== s.waves ? ' · ' + s.waves + ' 波' : '') +
         (missing ? ' · 怪物配置有缺项' : '')};
   });
-  const model = fit ? anchors.length + ' 个不同关卡提供用时基准。' :
-    '用' + route(base.stage.key,map) + '作单点保守推算，第二关累计 3 个完整单轮后可重新拟合。';
+  const model = fit ? anchors.length + ' 个不同关卡提供用时基准。' : base ?
+    '用' + route(base.stage.key,map) + '作单点保守推算，第二关累计 3 个完整单轮后可重新拟合。' :
+    '目前计时含失败，完成稳定通关后可推算其他关卡。';
   const incomplete = anchors.some(a => a.stage.estimateQuality === 'missing-monster');
   return {rows, note:model + (strong.length ? '' : ' 当前校准样本较短。') +
     (incomplete ? ' 计时基准关的怪物表有缺项，跨关推算也受影响。' : '') +
-    (gear.modeled && map === localStages ? (gear.incomplete || gear.goldIncomplete ?
+    (gear.modeled && rawMap === localStages ? (gear.incomplete || gear.goldIncomplete ?
       ' 部分属性尚未核实，推算只计已确认的加成。' : ' 已按当前英雄和账号已核实的加成逐怪结算。') : ' 当前使用基础奖励估算。')};
 }
 
@@ -322,18 +368,19 @@ const minRuns = 3;
 const minRewardSeconds = 120;
 
 function qualified(row, metric) {
-  return row && finite(row[metric]) && row.runs >= minRuns && row[metric + 'Seconds'] >= minRewardSeconds;
+  return row && finite(row[metric]) && (row[metric + 'Runs'] ?? row.runs) >= minRuns && row[metric + 'Seconds'] >= minRewardSeconds;
 }
 
 function samplingProgress(row, metric) {
   if (!row) return '等待首段有效采样';
   if (qualified(row,metric)) return null;
-  const runsLeft = Math.max(0,minRuns - row.runs);
+  const runs = row[metric + 'Runs'] ?? row.runs;
+  const runsLeft = Math.max(0,minRuns - runs);
   const secondsLeft = Math.max(0,Math.ceil(minRewardSeconds - row[metric + 'Seconds']));
   const remaining = [];
   if (runsLeft) remaining.push(runsLeft + ' 次通关');
   if (secondsLeft) remaining.push(secondsLeft + ' 秒有效采样');
-  return '已通关 ' + row.runs + ' 次 · 还差 ' + remaining.join('、');
+  return '有效通关 ' + runs + ' 次 · 还差 ' + remaining.join('、');
 }
 
 function plan(observed, projection, now, metric) {
@@ -352,12 +399,13 @@ function plan(observed, projection, now, metric) {
   const rows = projection.rows.map(r => {
     const obs = measured.get(r.key);
     return {...r, measuredXp:obs?.xp ?? null, measuredGold:obs?.gold ?? null,
-      runs:obs?.runs ?? null, fails:obs?.fails ?? null, basis:r.basis + (obs ? ' · ' + (obs.sampledSeconds / 60).toFixed(1) + ' 分实测' : '')};
+      runs:obs?.runs ?? null, fails:obs?.fails ?? null, basis:r.basis +
+        (obs ? ' · ' + ((metric === 'gold' ? obs.goldSeconds : obs.xpSeconds) / 60).toFixed(1) + ' 分实测' : '')};
   });
   const testedModel = rows.find(r => r.key === best?.key);
   const candidates = rows.filter(r => {
     const obs = measured.get(r.key);
-    return !qualified(obs,metric) && !(obs?.knownFails >= 3 && !obs.runs) &&
+    return finite(r[metric]) && !qualified(obs,metric) && !(obs?.knownFails >= 3 && !obs.runs) &&
       (!testedModel || r[metric] >= 0.90 * testedModel[metric]);
   }).sort((a,b) => b[metric] - a[metric]);
   const leader = candidates[0];
@@ -375,7 +423,7 @@ function plan(observed, projection, now, metric) {
     notes.push('同配置通关 ' + minRuns + ' 次、有效采样满 ' + minRewardSeconds + ' 秒后参与比较。');
   } else if (best) notes.push('可在' + best.route + '继续挂机。');
   if (tested.length === 1) notes.push('目前仅一关实测达标。');
-  if (metric === 'gold') notes.push('实测金币含同一时段的其他收入。');
+  if (metric === 'gold') notes.push('金币按击杀收入比较。旧记录缺少击杀金币明细的时段需重新采样。');
   // Measured routes absent from the model (e.g. a special stage) still belong in the plan.
   const modeledKeys = new Set(rows.map(r => r.key));
   for (const obs of observed.filter(r => !modeledKeys.has(r.key))) {
@@ -419,7 +467,7 @@ function liveXpProfile(now, hero, gear) {
     profileId, bossKey, normalXp, bossXp};
 }
 
-function report(state, mode, heroKey, goal = 'xp', petKey = null, petAccount = null) {
+function report(state, mode, heroKey, goal = 'xp', petKey = null, petAccount = null, plagueTarget = null) {
   const now = state.current;
   const heroes = now.party.map(h => ({key:String(h.key), label:heroName(h.key, now.version) + ' Lv.' + h.level}));
   const hero = now.party.find(h => String(h.key) === String(heroKey)) || now.party[0];
@@ -428,7 +476,18 @@ function report(state, mode, heroKey, goal = 'xp', petKey = null, petAccount = n
   const gear = summarizeGear(now, hero?.key, gearData);
   const matchingGearData = gearData?.gameVersion === now.version ? gearData : null;
   const gearItems = equippedRows(hero,matchingGearData);
-  const gearText = [];
+  let runeText = '符文识别 · 存档或符文表不完整，缩短效果待核实。';
+  if (gear.runesKnown) {
+    const shortening = gear.runes.filter(r => r.waveCountReduction > 0);
+    runeText = '符文识别 · 随存档更新：' + (shortening.length ?
+      shortening.map(r => r.name + ' Lv.' + r.level).join('、') +
+        '（已学 ' + shortening.length + ' 处），合计减少 ' + gear.waveCountReduction + ' 波。' :
+      '未学习缩短符文，减波数为 0。');
+    const currentStage = effectiveStage(catalog(now.version).get(String(now.stageKey)),gear,localData);
+    if (currentStage?.type === 'NORMAL' && currentStage.encountersKnown)
+      runeText += ' 当前关卡 ' + currentStage.baseWaves + ' → ' + currentStage.waves + ' 波。';
+  }
+  const gearText = [runeText];
   if (hero) {
     gearText.push(heroName(hero.key, now.version) + ' Lv.' + hero.level + ' · 已识别穿戴 ' +
       (hero.equipment || []).filter(e => e.itemKey).length + ' 件');
@@ -450,13 +509,15 @@ function report(state, mode, heroKey, goal = 'xp', petKey = null, petAccount = n
   if ((mode === 'plan' || mode === 'wiki') && catalog(now.version).size)
     source.push('本机关卡表 v' + now.version + (now.version === '1.3.2' ? '。' : '，等级系数暂按 Wiki 公式估算。'));
   source.push(...dataIssues);
-  const projection = hero && mode !== 'measured' ? project(observed,now,hero,gear,mode === 'pet') : {rows:[],note:''};
+  const projection = hero && mode !== 'measured' && mode !== 'plague' ? project(observed,now,hero,gear,mode === 'pet') : {rows:[],note:''};
   const selectionAccount = now.accountId ?? '0';
   const view = mode === 'plan' ? plan(observed,projection,now,metric) :
+    mode === 'plague' ? plaguePlan(state,plagueData,observed,readLiveRuns(path.join(stateDir,'live-runs.jsonl')),plagueTarget) :
     mode === 'pet' ? petPlan(now, matchingGearData, localData?.gameVersion === now.version ? localStages : null,
-      observed, projection.rows, petAccount && petAccount !== selectionAccount ? null : petKey, route, minRuns, minRewardSeconds) :
+      observed, projection.rows, petAccount && petAccount !== selectionAccount ? null : petKey, route, minRuns, minRewardSeconds,
+      Date.now(), new Map([...localStages].map(([key,stage]) => [key,effectiveStage(stage,gear,localData)]))) :
     mode === 'wiki' ? projection : {rows:observed,
-    note:'本表显示当前配置采过样的关卡。在「模型推算」可查看其余已通关的刷图候选。经验按所选英雄的增量计算，金币含同期其他来源。'};
+    note:'本表显示当前配置采过样的关卡。在「模型推算」可查看其余已通关的刷图候选。经验按所选英雄的增量计算，金币按击杀收入计算，旧记录缺少明细时显示“—”。'};
   const pick = metric => {
     let eligible = view.rows.filter(r => finite(r[metric]));
     if (!eligible.length) return '等待读取有效样本';
@@ -473,9 +534,12 @@ function report(state, mode, heroKey, goal = 'xp', petKey = null, petAccount = n
     pets:view.pets, selectedPet:view.selectedPet, petPickKey:view.petPickKey, petAccount:mode === 'pet' ? selectionAccount : undefined,
     savedStageKey:String(now.stageKey), farmStageKey:view.farmStageKey ?? null, trialStageKey:view.trialStageKey ?? null,
     sampleProgress:view.sampleProgress ?? null,
+    plagueTargets:view.plagueTargets,selectedPlagueTarget:view.selectedPlagueTarget,
+    plagueRateLabel:view.plagueRateLabel,plagueRuns:view.plagueRuns,
+    liveRunContext:now.accountId && petPool(now)!==null ? {account:now.accountId,build:now.buildId,version:now.version,petPool:petPool(now)}:null,
     location:route(now.stageKey,catalog(now.version)), party:heroes.map(h => h.label).join('  /  '),
     gold:finite(now.gold) ? fm(now.gold) : '—', version:now.version, xpPick:view.xpPick ?? pick('xp'), goldPick:view.goldPick ?? pick('gold'),
-    note:[...source, view.note].filter(Boolean).join(' '),
+    note:[[...source, view.note].filter(Boolean).join(' '), runeText].join('\n'),
     rows:view.rows, heroes, gearItems, gearSummary:gearText.join('\n'), selectedHero:hero ? String(hero.key) : '',
     liveXpProfile:liveXpProfile(now,hero,gear)};
 }
@@ -483,7 +547,7 @@ function report(state, mode, heroKey, goal = 'xp', petKey = null, petAccount = n
 module.exports = {interval, ingest, byRoute, project, report, collect};
 if (require.main === module) {
   const arg = name => process.argv.indexOf(name) < 0 ? null : process.argv[process.argv.indexOf(name) + 1];
-  try { console.log(JSON.stringify(report(collect(), arg('--mode') ?? 'plan', arg('--hero'), arg('--goal'), arg('--pet'), arg('--pet-account')))); }
+  try { console.log(JSON.stringify(report(collect(), arg('--mode') ?? 'plan', arg('--hero'), arg('--goal'), arg('--pet'), arg('--pet-account'), arg('--target')))); }
   catch (error) {
     console.log(JSON.stringify({ok:false, gameInstallDir:installDir, note:[...dataIssues].join(' '),
       message:error.code === 'ENOENT' && error.path === defaultSavePath() ? '未找到《TBH: 塔斯克巴·英雄》存档，请在游戏内保存一次。' : error.message}));

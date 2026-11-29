@@ -77,4 +77,4 @@ function equippedRows(hero, data) {
   });
 }
 
-module.exports = { equippedRows };
+module.exports = { equippedRows, formatStat };

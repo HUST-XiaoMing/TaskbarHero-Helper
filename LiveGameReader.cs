@@ -14,6 +14,11 @@ internal sealed class LiveGameFrame
     internal int StageKey;
     internal string Status, Stage, Wave, Combat, Hero, Gold, Kills;
     internal long? CombatGold, KillCount;
+    internal string SessionId;
+    internal long? StageClears, StageFails;
+    internal long? SamplingStartedTicks, SamplingFinishedTicks;
+    internal bool StageVerified = true;
+    internal bool Transition;
 }
 
 internal sealed class LiveXpProfile
@@ -83,6 +88,8 @@ internal sealed class LiveGameReader : IDisposable
     private long? startGold, startKills, lastGold, lastKills;
     private readonly LiveExperienceSegment experience = new LiveExperienceSegment();
     private long lastSampleTick;
+    private string sessionId;
+    private int lastVerifiedStage;
 
     [DllImport("kernel32.dll", SetLastError=true)]
     private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
@@ -131,6 +138,7 @@ internal sealed class LiveGameReader : IDisposable
                     if (handle.IsInvalid) { handle.Dispose(); status = "游戏未授予只读访问"; return false; }
                     game = handle;
                     module = image.BaseAddress.ToInt64();
+                    sessionId = Guid.NewGuid().ToString("N");
                     return true;
                 }
             }
@@ -198,7 +206,8 @@ internal sealed class LiveGameReader : IDisposable
     {
         if (!HasClass(dict,"Dictionary`2")) return null;
         int count = Int(dict + 0x20);
-        if (count <= 0 || count > limit) return null;
+        if (count < 0 || count > limit) return null;
+        if (count == 0) return new Dictionary<int,long>();
         long items = Ptr(dict + 0x18);
         if (items == 0) return null;
         long capacity = Ptr(items + 0x18);
@@ -221,11 +230,30 @@ internal sealed class LiveGameReader : IDisposable
         return categories != null && categories.TryGetValue(type,out dict) ? Counters(dict,limit) : null;
     }
 
+    private Dictionary<int,long> SettlementFields(LiveGameFrame frame, int stageKey, Dictionary<int,long> categories)
+    {
+        // Settlement counters are needed for all farming modes, even when no XP
+        // profile exists for this special stage. Missing categories stay unknown.
+        var clears = Category(categories,13,2048);
+        var fails = Category(categories,14,2048);
+        long stageClears, stageFails;
+        if (clears != null) {
+            clears.TryGetValue(stageKey,out stageClears);
+            frame.StageClears = stageClears;
+        }
+        if (fails != null) {
+            fails.TryGetValue(stageKey,out stageFails);
+            frame.StageFails = stageFails;
+        }
+        return clears;
+    }
+
     private void RewardFields(LiveGameFrame frame, int stageKey, int heroKey, LiveXpProfile profile)
     {
         long stats = Singleton(StatsManagerClass);
         if (!HasClass(stats,"yk")) return;
         var categories = Counters(Ptr(stats + 0x20),256);
+        var clears = SettlementFields(frame,stageKey,categories);
         var gold = Category(categories,2,256);
         var kills = Category(categories,0,2048);
         long value;
@@ -250,7 +278,6 @@ internal sealed class LiveGameReader : IDisposable
             profile.normalXp == null || profile.normalXp.Count > 128 || !frame.KillCount.HasValue) {
             experience.Reset(); return;
         }
-        var clears = Category(categories,13,2048);
         if (clears == null) { experience.Reset(); return; }
         long stageClears;
         clears.TryGetValue(stageKey,out stageClears);
@@ -283,12 +310,32 @@ internal sealed class LiveGameReader : IDisposable
         if (key < 1 || key > 1000000 || act < 0 || act > 100 || number < 0 || number > 100) throw new InvalidDataException();
         int phase = Int(manager + 0xC0);
         string[] phaseNames = {"", "刷怪", "战斗", "重整"};
-        var frame = new LiveGameFrame {Connected=true, StageKey=key, Stage=label,
+        var frame = new LiveGameFrame {Connected=true, SessionId=sessionId, StageKey=key, Stage=label,
             Combat=Int(manager + 0xE0) == 2 ? "挑战失败" : phase >= 0 && phase < phaseNames.Length ? phaseNames[phase] : ""};
         try { frame.Wave = HudWave(); } catch (InvalidDataException) { }
         try { RewardFields(frame,key,heroKey,profile); } catch (InvalidDataException) { ResetSegment(); }
         if (Ptr(cache + 0x10) != stage || Ptr(manager + 0x20) != cache) throw new InvalidDataException();
+        lastVerifiedStage = key;
         return frame;
+    }
+
+    private LiveGameFrame ReadWithSettlementFallback(int heroKey, LiveXpProfile profile)
+    {
+        try { return ReadFrame(heroKey,profile); }
+        catch (InvalidDataException) {
+            ResetSegment();
+            if (lastVerifiedStage < 1) throw;
+            // StageCache is unavailable for about three seconds at a normal
+            // plague settlement. The independent statistics singleton remains
+            // readable. Keep its timestamp, but do not claim the scene is known.
+            long stats = Singleton(StatsManagerClass);
+            if (!HasClass(stats,"yk")) throw;
+            var frame = new LiveGameFrame {Connected=true,SessionId=sessionId,StageKey=lastVerifiedStage,
+                StageVerified=false,Transition=true,Status="关卡切换核验中"};
+            SettlementFields(frame,lastVerifiedStage,Counters(Ptr(stats + 0x20),256));
+            if (!frame.StageClears.HasValue || !frame.StageFails.HasValue) throw;
+            return frame;
+        }
     }
 
     internal LiveGameFrame Sample(string directory, int heroKey, LiveXpProfile profile)
@@ -309,7 +356,10 @@ internal sealed class LiveGameReader : IDisposable
                 long tick = Stopwatch.GetTimestamp();
                 if (lastSampleTick != 0 && tick - lastSampleTick > 6 * Stopwatch.Frequency) ResetSegment();
                 lastSampleTick = tick;
-                return ReadFrame(heroKey,profile);
+                var frame = ReadWithSettlementFallback(heroKey,profile);
+                frame.SamplingStartedTicks = tick;
+                frame.SamplingFinishedTicks = Stopwatch.GetTimestamp();
+                return frame;
             } catch (InvalidDataException) {
                 ResetSegment();
                 return new LiveGameFrame {Status="等待可核对的游戏战况"};
@@ -334,6 +384,8 @@ internal sealed class LiveGameReader : IDisposable
         if (game != null) game.Dispose();
         game = null;
         module = 0;
+        sessionId = null;
+        lastVerifiedStage = 0;
         ResetSegment();
     }
 

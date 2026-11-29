@@ -26,6 +26,11 @@ internal sealed class Route
     public double? targetPerClear { get; set; }
     public double? targetPerHour { get; set; }
     public double? mobShare { get; set; }
+    public double? plaguePerHour { get; set; }
+    public double? plaguePerCycle { get; set; }
+    public double? plagueMultiplier { get; set; }
+    public string plagueTiming { get; set; }
+    public int? sampleCount { get; set; }
     public string basis { get; set; }
     public int? runs { get; set; }
     public int? fails { get; set; }
@@ -44,6 +49,18 @@ internal sealed class EquippedItem
     public string name { get; set; }
     public string stats { get; set; }
     public string affixes { get; set; }
+}
+
+internal sealed class PlagueHistoryRow
+{
+    public string route { get; set; }
+    public string startedAt { get; set; }
+    public string endedAt { get; set; }
+    public string result { get; set; }
+    public double? seconds { get; set; }
+    public double? uncertaintySeconds { get; set; }
+    public string source { get; set; }
+    public string basis { get; set; }
 }
 
 internal sealed class Report
@@ -70,9 +87,92 @@ internal sealed class Report
     public string selectedPet { get; set; }
     public string petAccount { get; set; }
     public string petPickKey { get; set; }
+    public List<PlannerChoice> plagueTargets { get; set; }
+    public string selectedPlagueTarget { get; set; }
+    public string plagueRateLabel { get; set; }
+    public List<PlagueHistoryRow> plagueRuns { get; set; }
+    public LiveRunContext liveRunContext { get; set; }
     public LiveXpProfile liveXpProfile { get; set; }
     public string gearSummary { get; set; }
     public List<EquippedItem> gearItems { get; set; }
+}
+
+internal sealed class PlagueHistoryWindow : Form
+{
+    private readonly DataGridView grid = new DataGridView();
+    private readonly Label summary = new Label();
+    private string previous;
+
+    internal PlagueHistoryWindow(Font font)
+    {
+        Text = "瘟疫之地 · 每轮记录";
+        Font = font;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        StartPosition = FormStartPosition.CenterParent;
+        ClientSize = new Size(960, 490);
+        MinimumSize = new Size(720, 340);
+        BackColor = Color.White;
+        var layout = new TableLayoutPanel {
+            Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(14)
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        summary.AutoSize = true;
+        summary.Dock = DockStyle.Fill;
+        summary.Padding = new Padding(3, 4, 3, 10);
+        layout.Controls.Add(summary, 0, 0);
+        grid.Dock = DockStyle.Fill;
+        grid.ReadOnly = true;
+        grid.AllowUserToAddRows = false;
+        grid.AllowUserToDeleteRows = false;
+        grid.RowHeadersVisible = false;
+        grid.BorderStyle = BorderStyle.None;
+        grid.BackgroundColor = Color.White;
+        grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+        grid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCellsExceptHeaders;
+        grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
+        grid.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+        grid.DefaultCellStyle.Padding = new Padding(3, 4, 3, 4);
+        grid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+        string[] names = {"难度 / 强度", "开始时间", "结束时间", "结果", "完整轮时 (秒)", "采样误差 ±秒", "计时来源", "说明"};
+        int[] weights = {115, 95, 95, 52, 72, 73, 92, 170};
+        for (int i = 0; i < names.Length; i++)
+            grid.Columns.Add(new DataGridViewTextBoxColumn {
+                HeaderText = names[i], FillWeight = weights[i], SortMode = DataGridViewColumnSortMode.NotSortable
+            });
+        layout.Controls.Add(grid, 0, 1);
+        Controls.Add(layout);
+    }
+
+    private static string LocalTime(string value)
+    {
+        DateTimeOffset parsed;
+        return DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed)
+            ? parsed.ToLocalTime().ToString("MM-dd HH:mm:ss.fff") : value ?? "—";
+    }
+
+    internal void UpdateReport(Report report)
+    {
+        var rows = (report.plagueRuns ?? new List<PlagueHistoryRow>()).Where(r => r != null).Take(100).ToList();
+        summary.Text = rows.Count == 0 ?
+            "暂无完整轮次。保持助手开启，观察到连续两次结算后开始记录；中途启动、换图和读取中断不计成完整轮次。" :
+            "最近 " + rows.Count + " 轮 · 实时记录采用结算到结算的完整周期，包含重整和等待。存档边界计时单独注明来源；收益指数不代表实际道具件数。";
+        string signature = new JavaScriptSerializer().Serialize(rows);
+        if (signature == previous) return;
+        previous = signature;
+        int first = Math.Max(0, grid.FirstDisplayedScrollingRowIndex);
+        grid.Rows.Clear();
+        foreach (var row in rows) {
+            string outcome = row.result == "success" ? "通关" : row.result == "failure" ? "失败" : row.result;
+            grid.Rows.Add(row.route, LocalTime(row.startedAt), LocalTime(row.endedAt), outcome,
+                row.seconds.HasValue ? row.seconds.Value.ToString("0.00", CultureInfo.InvariantCulture) : "—",
+                row.uncertaintySeconds.HasValue ? row.uncertaintySeconds.Value.ToString("0.00", CultureInfo.InvariantCulture) : "待核实",
+                row.source, row.basis);
+        }
+        grid.ClearSelection();
+        if (first < grid.RowCount) grid.FirstDisplayedScrollingRowIndex = first;
+    }
 }
 
 internal sealed class EquipmentWindow : Form
@@ -165,11 +265,17 @@ internal sealed class PlannerWindow : Form
     private readonly Label empty = new Label();
     private readonly Button refresh = new Button();
     private readonly Button gearButton = new Button();
+    private readonly Button codexButton = new Button();
     private readonly Button directoryButton = new Button();
+    private readonly Button runHistoryButton = new Button();
     private const string SettingsKey = @"HKEY_CURRENT_USER\Software\TaskbarHeroPlanner";
     private string selectedDirectory = ReadRegistryString(SettingsKey, "GameDirectory");
     private volatile string liveDirectory;
     private EquipmentWindow equipmentWindow;
+    private CodexWindow codexWindow;
+    private PlagueHistoryWindow runHistoryWindow;
+    private volatile LiveRunContext liveRunContext;
+    private volatile string runJournalWarning;
     private Report latestReport;
     private string lastCheckTime;
     private string liveStageKey;
@@ -183,6 +289,8 @@ internal sealed class PlannerWindow : Form
     private string columnLayout = null;
     private int displayedMode;
     private string requestedPetKey;
+    private string requestedPlagueTarget;
+    private List<PlannerChoice> plagueTargetChoices = new List<PlannerChoice>();
     private bool replacingChoices;
     private bool requestChanged;
     private bool resetScroll;
@@ -195,18 +303,22 @@ internal sealed class PlannerWindow : Form
     [STAThread]
     private static void Main()
     {
+        bool created;
+        using (var instance = new System.Threading.Mutex(true, "Local\\TaskbarHeroHelper.Player", out created)) {
+        if (!created) return;
         try { SetProcessDpiAwarenessContext(new IntPtr(-4)); }
         catch (EntryPointNotFoundException) { SetProcessDPIAware(); }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new PlannerWindow());
+        }
     }
 
     private PlannerWindow()
     {
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        Text = "Taskbar Hero · 刷图助手";
+        Text = "Taskbar Hero · 刷图助手 1.1.1";
         Font = new Font("Microsoft YaHei UI", 9F);
         ForeColor = Ink;
         BackColor = Color.White;
@@ -227,9 +339,10 @@ internal sealed class PlannerWindow : Form
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         Controls.Add(layout);
 
-        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, Margin = Padding.Empty };
+        var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 6, Margin = Padding.Empty };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -254,9 +367,20 @@ internal sealed class PlannerWindow : Form
         ConfigureDirectoryButton();
         header.Controls.Add(directoryButton, 2, 0);
         header.Controls.Add(gearButton, 3, 0);
+        codexButton.Text = "物品图鉴";
+        codexButton.AutoSize = true;
+        codexButton.Anchor = AnchorStyles.Right;
+        codexButton.Margin = new Padding(0, 0, 10, 0);
+        codexButton.Click += delegate {
+            if (codexWindow == null || codexWindow.IsDisposed)
+                codexWindow = new CodexWindow(Font, () => liveDirectory ?? selectedDirectory);
+            if (codexWindow.Visible) codexWindow.Activate();
+            else codexWindow.Show(this);
+        };
+        header.Controls.Add(codexButton, 4, 0);
         var pinned = new CheckBox {Text = "窗口置顶", AutoSize = true, Anchor = AnchorStyles.Right};
         pinned.CheckedChanged += delegate { TopMost = pinned.Checked; };
-        header.Controls.Add(pinned, 4, 0);
+        header.Controls.Add(pinned, 5, 0);
         layout.Controls.Add(header, 0, 0);
         live.AutoSize = true;
         live.Dock = DockStyle.Fill;
@@ -303,7 +427,7 @@ internal sealed class PlannerWindow : Form
         mode.DropDownStyle = ComboBoxStyle.DropDownList;
         mode.Anchor = AnchorStyles.Left;
         mode.Width = 106;
-        mode.Items.AddRange(new object[] {"刷图规划", "实测收益", "模型推算", "宠物刷图"});
+        mode.Items.AddRange(new object[] {"刷图规划", "实测收益", "模型推算", "宠物刷图", "瘟疫效率"});
         mode.SelectedIndex = 0;
         toolbar.Controls.Add(mode, 2, 0);
         var targetCaption = new Label {
@@ -326,9 +450,10 @@ internal sealed class PlannerWindow : Form
         pet.Enabled = false;
         pet.Visible = false;
         pet.SelectedIndexChanged += delegate {
-            if (!replacingChoices && mode.SelectedIndex == 3) {
+            if (!replacingChoices && (mode.SelectedIndex == 3 || mode.SelectedIndex == 4)) {
                 var choice = pet.SelectedItem as PlannerChoice;
-                requestedPetKey = choice == null ? null : choice.key;
+                if (mode.SelectedIndex == 4) requestedPlagueTarget = choice == null ? null : choice.key;
+                else requestedPetKey = choice == null ? null : choice.key;
                 ChangeQuery();
             }
         };
@@ -337,14 +462,28 @@ internal sealed class PlannerWindow : Form
         toolbar.Controls.Add(targetBox, 4, 0);
         mode.SelectedIndexChanged += delegate {
             bool petMode = mode.SelectedIndex == 3;
-            heroCaption.Text = petMode ? "战况英雄" : "规划英雄";
-            targetCaption.Text = petMode ? "目标宠物" : "目标";
-            targetBox.Width = petMode ? 165 : 113;
-            sort.Visible = !petMode;
-            pet.Visible = petMode;
-            if (petMode) pet.Enabled = false;
+            bool plagueMode = mode.SelectedIndex == 4;
+            heroCaption.Text = petMode || plagueMode ? "战况英雄" : "规划英雄";
+            targetCaption.Text = petMode ? "目标宠物" : plagueMode ? "掉落目标" : "目标";
+            targetBox.Width = petMode || plagueMode ? 165 : 113;
+            sort.Visible = !petMode && !plagueMode;
+            pet.Visible = petMode || plagueMode;
+            if (petMode || plagueMode) pet.Enabled = false;
+            runHistoryButton.Visible = plagueMode;
             ChangeQuery();
         };
+        runHistoryButton.Text = "每轮记录";
+        runHistoryButton.AutoSize = true;
+        runHistoryButton.Anchor = AnchorStyles.Right;
+        runHistoryButton.Visible = false;
+        runHistoryButton.Click += delegate {
+            if (runHistoryWindow == null || runHistoryWindow.IsDisposed)
+                runHistoryWindow = new PlagueHistoryWindow(Font);
+            if (latestReport != null) runHistoryWindow.UpdateReport(latestReport);
+            if (runHistoryWindow.Visible) runHistoryWindow.Activate();
+            else runHistoryWindow.Show(this);
+        };
+        toolbar.Controls.Add(runHistoryButton, 5, 0);
         refresh.Text = "立即刷新";
         refresh.AutoSize = true;
         refresh.Anchor = AnchorStyles.Right;
@@ -501,6 +640,8 @@ internal sealed class PlannerWindow : Form
     private void MonitorLive()
     {
         // One reader, owned by this worker, so closing the form never races a pending read.
+        var tracker = new LiveRunTracker(Stopwatch.Frequency, 1.0);
+        string journalPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "state", "live-runs.jsonl");
         using (var game = new LiveGameReader()) {
             try {
                 do {
@@ -510,6 +651,15 @@ internal sealed class PlannerWindow : Form
                     try { frame = game.Sample(directory, selected.Item1, selected.Item2); }
                     catch (Win32Exception) { /* The process may have exited during a read. */ }
                     catch (InvalidOperationException) { /* The game may be transitioning. */ }
+                    var context = liveRunContext;
+                    bool plague = frame != null && IsPlagueStage(frame.StageKey);
+                    var complete = tracker.Observe(plague ? frame : null, context, Stopwatch.GetTimestamp(), DateTime.UtcNow);
+                    if (complete != null) {
+                        try { LiveRunJournal.Append(journalPath, complete); }
+                        catch (IOException) { runJournalWarning = "有轮次未能写入记录，请检查助手目录是否可写"; }
+                        catch (UnauthorizedAccessException) { runJournalWarning = "有轮次未能写入记录，助手目录无写入权限"; }
+                        catch (SecurityException) { runJournalWarning = "有轮次未能写入记录，助手目录访问受限"; }
+                    }
                     DateTime time = DateTime.Now;
                     if (!stopLive.WaitOne(0)) {
                         try { BeginInvoke((MethodInvoker)delegate {
@@ -518,11 +668,24 @@ internal sealed class PlannerWindow : Form
                         }); }
                         catch (InvalidOperationException) { /* The form was closed. */ }
                     }
-                } while (!stopLive.WaitOne(1000));
+                } while (!stopLive.WaitOne(250));
             } finally {
                 stopLive.Dispose();
             }
         }
+    }
+
+    private static bool IsPlagueStage(int key)
+    {
+        return key >= 201201 && key <= 201220 || key >= 201301 && key <= 201320 || key >= 201401 && key <= 201420;
+    }
+
+    private static string LiveStageName(LiveGameFrame frame)
+    {
+        if (frame == null) return null;
+        if (!IsPlagueStage(frame.StageKey)) return frame.Stage;
+        string[] names = {"", "", "噩梦", "地狱", "折磨"};
+        return names[frame.StageKey / 100 % 10] + "瘟疫之地 · 强度 " + (frame.StageKey % 100);
     }
 
     private void UpdateLiveHero()
@@ -543,32 +706,34 @@ internal sealed class PlannerWindow : Form
     private void ShowLive(LiveGameFrame frame, DateTime time)
     {
         if (IsDisposed || Disposing) return;
-        string key = frame != null && frame.Connected && frame.StageKey > 0
+        string key = frame != null && frame.Connected && frame.StageVerified && frame.StageKey > 0
             ? frame.StageKey.ToString(CultureInfo.InvariantCulture) : null;
         if (key != liveStageKey) {
             liveStageKey = key;
-            liveStageName = key == null ? null : frame.Stage;
+            liveStageName = key == null ? null : LiveStageName(frame);
             bool petMode = mode.SelectedIndex == 3;
-            if ((mode.SelectedIndex == 0 || petMode) && displayedMode == mode.SelectedIndex && latestReport != null) {
+            bool plagueMode = mode.SelectedIndex == 4;
+            if ((mode.SelectedIndex == 0 || petMode || plagueMode) && displayedMode == mode.SelectedIndex && latestReport != null) {
                 ShowPicks(latestReport);
                 foreach (DataGridViewRow row in table.Rows) {
                     Route route = row.Tag as Route;
                     if (route != null) {
                         string basis = PlanBasis(route);
-                        var cell = row.Cells[5];
+                        var cell = row.Cells[plagueMode ? 6 : 5];
                         if (!Object.Equals(cell.Value, basis)) cell.Value = basis;
                     }
                 }
             }
         }
-        if (frame == null || !frame.Connected) {
+        if (frame == null || !frame.Connected || !frame.StageVerified) {
             live.ForeColor = Muted;
             SetLabel(live, "实时战况　" + (frame == null || String.IsNullOrWhiteSpace(frame.Status)
-                ? "本次未读取到游戏" : frame.Status) + "　·　推荐随存档更新");
+                ? "本次未读取到游戏" : frame.Status) + "　·　推荐随存档更新" +
+                (runJournalWarning == null ? "" : "　·　" + runJournalWarning));
             return;
         }
         live.ForeColor = Color.FromArgb(28, 77, 76);
-        string details = Join(frame.Stage, frame.Wave, frame.Combat, frame.Kills, frame.Hero, frame.Gold, frame.Status);
+        string details = Join(LiveStageName(frame), frame.Wave, frame.Combat, frame.Kills, frame.Hero, frame.Gold, frame.Status, runJournalWarning);
         SetLabel(live, "实时战况 " + time.ToString("HH:mm:ss") + "　" +
             (String.IsNullOrWhiteSpace(details) ? "等待战斗读数" : details));
     }
@@ -633,15 +798,20 @@ internal sealed class PlannerWindow : Form
         };
     }
 
-    private void ConfigureColumns(bool planning, bool goldGoal, bool petMode)
+    private void ConfigureColumns(bool planning, bool goldGoal, bool petMode, bool plagueMode)
     {
-        string layout = petMode ? "pet" : planning ? (goldGoal ? "plan-gold" : "plan-xp") : "rates";
+        string rateLabel = latestReport == null || String.IsNullOrWhiteSpace(latestReport.plagueRateLabel)
+            ? "目标收益 / 时" : latestReport.plagueRateLabel;
+        string layout = plagueMode ? "plague/" + rateLabel : petMode ? "pet" : planning ? (goldGoal ? "plan-gold" : "plan-xp") : "rates";
         if (layout == columnLayout) return;
         columnLayout = layout;
         string metric = goldGoal ? "金币" : "经验";
         string[] names;
         int[] weights;
-        if (petMode) {
+        if (plagueMode) {
+            names = new string[] {"难度 / 强度", rateLabel, "采样折算/轮", "完整轮时", "面板加成", "通关 / 失败", "依据"};
+            weights = new int[] {112, 92, 72, 95, 61, 68, 155};
+        } else if (petMode) {
             names = new string[] {"关卡（双击查看）", "目标怪 / 时", "目标怪 / 轮", "小怪占比", "参考秒数", "依据"};
             weights = new int[] {145, 86, 83, 67, 67, 125};
         } else if (planning) {
@@ -656,7 +826,16 @@ internal sealed class PlannerWindow : Form
             var column = new DataGridViewTextBoxColumn {
                 HeaderText = names[i], FillWeight = weights[i], SortMode = DataGridViewColumnSortMode.NotSortable
             };
-            if (i == (planning || petMode ? 5 : 4)) column.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+            if (i == (plagueMode ? 6 : planning || petMode ? 5 : 4) || plagueMode && i == 3)
+                column.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+            if (plagueMode && (i == 1 || i == 2))
+                column.ToolTipText = "所选目标的可比较收益。若表头注明收益指数，它只用于同一目标跨强度比较，不代表实际道具件数。详见依据。";
+            if (plagueMode && i == 2)
+                column.ToolTipText += " 此列按掉箱存档区间和结算次数折算，并非逐轮实得掉落；与实时完整轮时可能来自不同采样区间。";
+            if (plagueMode && i == 3)
+                column.ToolTipText = "完整轮次为结算到结算，含重整与等待。实时计时注明采样误差；存档计时注明边界来源。逐轮详情见“每轮记录”。";
+            if (plagueMode && i == 4)
+                column.ToolTipText = "当前目标的掉落加成倍率，不能直接当作实际掉落概率。";
             if (petMode && i == 2) column.ToolTipText = "每轮预计遇到的目标怪数量，包含符合条件的关底首领。";
             if (petMode && i == 3) column.ToolTipText = "目标在随机小怪池中的生成权重占比，关底首领单独计算。";
             table.Columns.Add(column);
@@ -665,13 +844,25 @@ internal sealed class PlannerWindow : Form
 
     private static string StagePage(string key)
     {
-        if (key == null || key.Length != 4 || key[0] < '1' || key[0] > '4' || key[1] < '1' || key[1] > '3')
-            return null;
-        int stage;
-        if (!ValidKey(key) || !Int32.TryParse(key.Substring(2), out stage) || stage < 1 || stage > 10)
-            return null;
+        int value;
+        if (!ValidKey(key) || !Int32.TryParse(key, out value)) return null;
+        int difficulty, act, stage;
+        if (key.Length == 6 && value >= 201201 && value <= 201420) {
+            difficulty = (value - 201200) / 100 + 1;
+            act = 4;
+            stage = value % 100;
+            if (stage < 1 || stage > 20) return null;
+        } else if (key.Length == 4) {
+            difficulty = value / 1000 - 1;
+            act = value / 100 % 10;
+            stage = value % 100;
+            if (difficulty < 0 || difficulty > 3 || act < 1 || act > 3) return null;
+            if (stage == 19 && difficulty > 0) stage = 11;
+            else if (stage < 1 || stage > 10) return null;
+        } else return null;
         string[] difficulties = { "normal", "nightmare", "hell", "torment" };
-        return "https://tbhwiki.org/zh/stages?act=" + key[1] + "&difficulty=" + difficulties[key[0] - '1'] + "&stage=" + key;
+        return "https://tbhindex.com/zh/wiki/stages?difficulty=" + difficulties[difficulty] +
+            "&act=" + act.ToString(CultureInfo.InvariantCulture) + "&stage=" + stage.ToString(CultureInfo.InvariantCulture);
     }
 
     private void PollNow()
@@ -690,6 +881,12 @@ internal sealed class PlannerWindow : Form
                     latestReport.petAccount.Length <= 64 && latestReport.petAccount.All(Uri.IsHexDigit) &&
                     latestReport.pets.Any(p => p != null && p.key == requestedPetKey))
                     args += " --pet " + requestedPetKey + " --pet-account " + latestReport.petAccount;
+                break;
+            case 4:
+                args = "--mode plague";
+                if (ValidTargetKey(requestedPlagueTarget) &&
+                    plagueTargetChoices.Any(p => p != null && p.key == requestedPlagueTarget))
+                    args += " --target " + requestedPlagueTarget;
                 break;
             default: args = "--mode plan --goal " + (sort.SelectedIndex == 1 ? "gold" : "xp"); break;
         }
@@ -711,9 +908,15 @@ internal sealed class PlannerWindow : Form
         return !String.IsNullOrEmpty(key) && key.Length < 25 && key.All(c => c >= '0' && c <= '9');
     }
 
-    private void UpdateChoices(ComboBox picker, List<PlannerChoice> options, string selectedKey)
+    private static bool ValidTargetKey(string key)
     {
-        var choices = options.Where(h => h != null && ValidKey(h.key)).ToList();
+        return !String.IsNullOrEmpty(key) && key.Length <= 64 && key.All(c =>
+            c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == ':');
+    }
+
+    private void UpdateChoices(ComboBox picker, List<PlannerChoice> options, string selectedKey, bool namedTargets = false)
+    {
+        var choices = options.Where(h => h != null && (namedTargets ? ValidTargetKey(h.key) : ValidKey(h.key))).ToList();
         var current = picker.Items.Cast<PlannerChoice>().ToList();
         var previous = picker.SelectedItem as PlannerChoice;
         picker.Enabled = choices.Count > 1;
@@ -808,11 +1011,22 @@ internal sealed class PlannerWindow : Form
     {
         bool planning = mode.SelectedIndex == 0;
         bool petMode = mode.SelectedIndex == 3;
+        bool plagueMode = mode.SelectedIndex == 4;
         string left = planning ? "挂机推荐 · 实测" : "经验优先";
         string right = planning ? "下一关试刷" : "金币优先";
         string farm = report.xpPick, trial = report.goldPick, detail = report.note;
         string location = Named("存档关卡", report.location);
         string noteState = report.ok ? "随存档自动更新" : "等待读取存档";
+        if (plagueMode) {
+            left = "当前目标 · 最高已测效率";
+            right = "限制与试刷建议";
+            if (report.farmStageKey != null && report.farmStageKey == (liveStageKey ?? report.savedStageKey))
+                left += liveStageKey != null ? " · 当前关卡" : " · 存档关卡";
+            if (runJournalWarning != null) {
+                noteState = "轮次记录写入异常";
+                detail = (detail ?? "") + "\n" + runJournalWarning + "。";
+            }
+        }
         if (petMode) {
             left = "推荐刷取关卡";
             right = "宠物解锁进度";
@@ -858,12 +1072,12 @@ internal sealed class PlannerWindow : Form
         SetLabel(secondHeading, right);
         SetLabel(xpPick, String.IsNullOrWhiteSpace(farm) ? "等待数据" : farm);
         SetLabel(goldPick, String.IsNullOrWhiteSpace(trial) ? "等待数据" : trial);
-        noteStatus.Visible = planning || petMode;
-        if (planning || petMode) SetLabel(noteStatus, Join(petMode ? "宠物刷取说明" : "规划解读", noteState,
+        noteStatus.Visible = planning || petMode || plagueMode;
+        if (planning || petMode || plagueMode) SetLabel(noteStatus, Join(plagueMode ? "瘟疫效率解读" : petMode ? "宠物刷取说明" : "规划解读", noteState,
             Named("最近检查", lastCheckTime), Named("数据存档", report.updated)));
         SetLabel(note, detail);
         note.Visible = !String.IsNullOrWhiteSpace(detail);
-        note.Parent.Visible = planning || petMode || !String.IsNullOrWhiteSpace(detail);
+        note.Parent.Visible = planning || petMode || plagueMode || !String.IsNullOrWhiteSpace(detail);
         SetLabel(profile, Join(location, Named("存档金币", report.gold), Named("版本", report.version)));
     }
 
@@ -872,12 +1086,22 @@ internal sealed class PlannerWindow : Form
         latestReport = report;
         displayedMode = mode.SelectedIndex;
         lastCheckTime = report.ok ? DateTime.Now.ToString("HH:mm:ss") : null;
+        if (report.ok) liveRunContext = report.liveRunContext;
         gearButton.Enabled = report.ok && !String.IsNullOrWhiteSpace(report.gearSummary);
+        runHistoryButton.Enabled = report.ok;
         if (equipmentWindow != null && !equipmentWindow.IsDisposed) equipmentWindow.UpdateReport(report);
+        if (runHistoryWindow != null && !runHistoryWindow.IsDisposed && report.plagueRuns != null)
+            runHistoryWindow.UpdateReport(report);
         if (report.heroes != null) UpdateChoices(hero, report.heroes, report.selectedHero);
         if (mode.SelectedIndex == 3) {
             UpdateChoices(pet, report.pets ?? new List<PlannerChoice>(), report.selectedPet);
             if (requestedPetKey != report.selectedPet) requestedPetKey = null;
+        }
+        if (mode.SelectedIndex == 4) {
+            plagueTargetChoices = (report.plagueTargets ?? new List<PlannerChoice>()).Where(p =>
+                p != null && ValidTargetKey(p.key)).ToList();
+            UpdateChoices(pet, plagueTargetChoices, report.selectedPlagueTarget, true);
+            requestedPlagueTarget = report.selectedPlagueTarget;
         }
         UpdateLiveHero();
         SetLabel(state, report.ok ? Named("存档推荐更新", report.updated) : report.message);
@@ -887,6 +1111,7 @@ internal sealed class PlannerWindow : Form
         routes = report.ok && report.rows != null ? report.rows.Where(s => s != null).ToList() : new List<Route>();
         empty.Visible = routes.Count == 0;
         empty.Text = !report.ok ? report.message :
+            mode.SelectedIndex == 4 ? "暂无可比较的瘟疫之地记录，先在目标强度连续刷取" :
             mode.SelectedIndex == 3 ? "暂无可推荐的宠物刷取关卡" : "暂无可比较的关卡";
         RenderRoutes(resetScroll);
         resetScroll = false;
@@ -902,9 +1127,11 @@ internal sealed class PlannerWindow : Form
         bool planning = mode.SelectedIndex == 0;
         bool goldGoal = sort.SelectedIndex == 1;
         bool petMode = mode.SelectedIndex == 3;
+        bool plagueMode = mode.SelectedIndex == 4;
         IEnumerable<Route> ordered = routes;
-        if (!petMode) ordered = routes.OrderByDescending(r => goldGoal ? r.gold : r.xp);
-        string signature = mode.SelectedIndex + "/" + sort.SelectedIndex + "/" + (planning || petMode ? latestReport.savedStageKey : null) +
+        if (!petMode && !plagueMode) ordered = routes.OrderByDescending(r => goldGoal ? r.gold : r.xp);
+        string signature = mode.SelectedIndex + "/" + sort.SelectedIndex + "/" + (planning || petMode || plagueMode ? latestReport.savedStageKey : null) +
+            "/" + (plagueMode ? latestReport.plagueRateLabel : null) +
             "/" + new JavaScriptSerializer().Serialize(ordered.ToList());
         if (signature == rendered) {
             if (startAtTop && table.RowCount > 0) table.FirstDisplayedScrollingRowIndex = 0;
@@ -917,10 +1144,17 @@ internal sealed class PlannerWindow : Form
         table.SuspendLayout();
         try {
             table.Rows.Clear();
-            ConfigureColumns(planning, goldGoal, petMode);
+            ConfigureColumns(planning, goldGoal, petMode, plagueMode);
             foreach (Route r in ordered) {
                 int index;
-                if (petMode) {
+                if (plagueMode) {
+                    index = table.Rows.Add(r.route, Number(r.plaguePerHour, "#,##0.##"),
+                        Number(r.plaguePerCycle, "0.###"), String.IsNullOrWhiteSpace(r.plagueTiming) ? "待完整轮次" : r.plagueTiming,
+                        r.plagueMultiplier.HasValue ? "+" + Number((r.plagueMultiplier.Value - 1) * 100, "0.#") + "%" : "—",
+                        Number(r.runs, "0") + " / " + Number(r.fails, "0"), PlanBasis(r));
+                    table.Rows[index].Cells[3].ToolTipText = r.sampleCount.HasValue ?
+                        "仅计时轮数 " + r.sampleCount.Value + " 次，不是掉箱采样次数；详细来源和误差见每轮记录。" : "等待有效完整轮次。";
+                } else if (petMode) {
                     index = table.Rows.Add(r.route, Number(r.targetPerHour, "#,##0.##"),
                         Number(r.targetPerClear, "0.##"), Number(r.mobShare, "0.#%"),
                         Number(r.seconds, "0.##"), PlanBasis(r));
@@ -934,7 +1168,7 @@ internal sealed class PlannerWindow : Form
                 }
                 string page = StagePage(r.key);
                 table.Rows[index].Tag = r;
-                table.Rows[index].Cells[0].ToolTipText = page == null ? "Wiki 暂无此关卡条目" : "双击查看本关怪物、Boss 和掉落";
+                table.Rows[index].Cells[0].ToolTipText = page == null ? "此关卡暂未匹配到 TBH Index 页面" : "双击在 TBH Index 查看本关怪物、Boss 和掉落";
                 if (selected != null && r.key == selected.key) restore = index;
             }
             if (restore >= 0) table.CurrentCell = table.Rows[restore].Cells[0];

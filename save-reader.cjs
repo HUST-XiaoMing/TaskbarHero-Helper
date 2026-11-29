@@ -65,8 +65,8 @@ function buildFingerprint(player, heroes, items) {
   const party = heroes.map(h => [
     h.heroKey, h.HeroLevel, (h.equippedItemIds ?? []).map(equipment), h.equippedSKillKey
   ]);
-  const upgrades = (rows, key) => (rows ?? []).filter(r => r.Level > 0)
-    .map(r => [r[key], r.Level]).sort((a, b) => a[0] - b[0]);
+  const upgrades = (rows, key) => Array.isArray(rows) ? rows.filter(r => r.Level > 0)
+    .map(r => [r[key], r.Level]).sort((a, b) => a[0] - b[0]) : null;
   const relics = (player.relicEquipSaveData?.ReliquarySlots ?? [])
     .map(slot => [equipment(slot.ReliquaryUid), (slot.RelicUids ?? []).map(equipment)]);
   return fingerprint('build-v1', party, player.commonSaveData.ArrangedPetKey,
@@ -160,7 +160,7 @@ function summarize(bytes, savedAt) {
       petKey: nonnegative(common.ArrangedPetKey),
       unlockedPetKeys: Array.isArray(player.PetSaveData) ? player.PetSaveData
         .filter(pet => pet.IsUnlock === true && pet.PetKey > 0).map(pet => Number(pet.PetKey)) : null,
-      runes: learned(player.RuneSaveData, 'RuneKey'),
+      runes: Array.isArray(player.RuneSaveData) ? learned(player.RuneSaveData, 'RuneKey') : null,
       attributes: learned(player.attributeSaveDatas, 'Key'),
       relicSlots: (player.relicEquipSaveData?.ReliquarySlots ?? []).map((r, slot) => ({
         holder: wornItem(items, r.ReliquaryUid, slot),
@@ -180,6 +180,15 @@ function summarize(bytes, savedAt) {
     allStageCounters,
     monsterKills: Array.isArray(player.aggregateSaveDatas) ? keyedTotals(0) : null,
     storedItemQuantities: storedItemQuantities(player, items),
+    plague: {
+      boxesObtained: Array.isArray(player.aggregateSaveDatas) ? Object.fromEntries(player.aggregateSaveDatas
+        .filter(r => Number(r.Content) === 2 && r.Type === 3 && r.SubKey >= 0)
+        .map(r => [r.SubKey, nonnegative(r.Value)])) : null,
+      boxesOpened: Array.isArray(player.aggregateSaveDatas) ? Object.fromEntries(player.aggregateSaveDatas
+        .filter(r => Number(r.Content) === 2 && r.Type === 16 && r.SubKey >= 0)
+        .map(r => [r.SubKey, nonnegative(r.Value)])) : null,
+      lastPlayedIntensities: Array.isArray(common.lastPlayedPlagueIntensity) ? common.lastPlayedPlagueIntensity.map(nonnegative) : null
+    },
     gold: nonnegative((player.currenySaveDatas ?? []).find(c => c.Key === 100001)?.Quantity),
     goldEarned: aggregate(2, 0),
     goldSource1: aggregate(2, 1)

@@ -19,7 +19,7 @@ function eventEntry(now, event, gate, stages, time) {
     '每次耗票 ' + gate.ticketAmount + ' 张' + (qty == null ? '' : '，持有 ' + fmt(qty) + ' 张')].join(' · ')};
 }
 
-function petPlan(now, data, stages, observed, projected, requested, route, minRuns, minSeconds, time = Date.now()) {
+function petPlan(now, data, stages, observed, projected, requested, route, minRuns, minSeconds, time = Date.now(), adjustedStages = stages) {
   const empty = {pets:[], selectedPet:null, petPickKey:null, rows:[], xpPick:'暂无刷取推荐', goldPick:'—'};
   if (!data?.petUnlockSchema || !stages)
     return {...empty, note:'等待与当前游戏版本匹配的宠物表和关卡表。'};
@@ -51,6 +51,7 @@ function petPlan(now, data, stages, observed, projected, requested, route, minRu
     for (const [key,gate] of Object.entries(event.stages)) events.set(key,{id,event,gate});
   }
   const rows = [];
+  let adjustedCounts = false;
   for (const stage of stages.values()) {
     const key = stage.key, entry = events.get(key);
     if (unlock.eventKey && String(unlock.eventKey) !== entry?.id) continue;
@@ -62,23 +63,35 @@ function petPlan(now, data, stages, observed, projected, requested, route, minRu
     if (!weight && !isBoss) continue;
     const totalWeight = Object.values(weights).reduce((sum,w) => sum+w,0);
     const mobShare = totalWeight > 0 ? weight / totalWeight : 0;
-    const perClear = stage.enemyCountEstimate * mobShare + Number(isBoss);
-    if (!Number.isFinite(perClear) || perClear <= 0) continue;
+    const encounter = adjustedStages.get(key) || stage;
+    const countsKnown = encounter.encountersKnown !== false && Number.isFinite(encounter.enemyCountEstimate);
+    const perClear = countsKnown ? encounter.enemyCountEstimate * mobShare + Number(isBoss) : null;
+    if (countsKnown && perClear <= 0) continue;
+    if (countsKnown && encounter.enemyCountEstimate !== stage.enemyCountEstimate) adjustedCounts = true;
     let access = {rank:0};
     if (entry) access = eventEntry(now,entry.event,entry.gate,stages,time);
     else if (plague) access = {rank:3, basis:'特殊来源 · 消耗污染度，入口有冷却'};
     else if (!cleared) access = {rank:2, basis:'尚无通关记录'};
     const obs = measured.get(key), estimate = times.get(key);
     const seconds = obs?.seconds ?? estimate?.seconds ?? null;
-    const hasSample = obs?.killRuns >= minRuns && obs.killSeconds >= minSeconds;
+    const hasSample = obs && obs.killRuns + (obs.killFails || 0) >= minRuns && obs.killSeconds >= minSeconds;
     const actual = hasSample ? (obs.kills[target] || 0) * 3600 / obs.killSeconds : null;
-    const rate = actual ?? (seconds > 0 ? perClear * 3600 / seconds : null);
+    const rate = actual ?? (perClear != null && seconds > 0 ? perClear * 3600 / seconds : null);
+    if (!countsKnown && actual == null)
+      access = {...access, rank:Math.max(1,access.rank), reason:access.reason || '当前波数效果待核实'};
+    if (actual == null && obs?.knownFails >= minRuns && !obs.runs) {
+      access = {...access, rank:Math.max(1,access.rank), reason:access.reason || '本配置尚未通关'};
+      access.basis = [access.basis, '本配置已失败 ' + obs.knownFails + ' 次、通关 0 次'].filter(Boolean).join(' · ');
+    }
     const basis = [];
-    if (actual != null) basis.push('击杀实测 ' + (obs.killSeconds/60).toFixed(1) + ' 分');
-    else if (obs?.seconds > 0) basis.push('怪池推算 · ' + (obs.robust ? '整轮中位' : obs.exact ? '整轮计时' : '波次计时'));
+    if (actual != null) basis.push('击杀实测 ' + (obs.killSeconds/60).toFixed(1) + ' 分' +
+      (obs.killFails > 0 ? ' · 含 ' + obs.killFails + ' 次失败' : ''));
+    else if (!countsKnown) basis.push('当前波数效果待核实');
+    else if (obs?.seconds > 0) basis.push('怪池推算 · ' + (obs.knownFails > 0 ? '含失败均时' : obs.robust ? '整轮中位' : obs.exact ? '整轮计时' : '波次计时'));
     else if (estimate) basis.push('怪池推算 · ' + estimate.basis);
     else basis.push('每轮推算 · 待计时');
-    if (isBoss) basis.push('含 1 只关底目标');
+    if (!countsKnown && actual != null) basis.push('当前波数效果待核实');
+    if (isBoss && countsKnown) basis.push('含 1 只关底目标');
     if (stage.estimateQuality === 'missing-monster' && !estimate?.basis.includes('缺项')) basis.push('怪池有缺项');
     if (access.basis) basis.push(access.basis);
     const name = plague ? stage.difficultyLabel + '瘟疫之地 · 强度 ' + stage.no :
@@ -88,7 +101,8 @@ function petPlan(now, data, stages, observed, projected, requested, route, minRu
       availabilityRank:access.rank, reason:access.reason});
   }
   rows.sort((a,b) => a.availabilityRank - b.availabilityRank ||
-    (b.targetPerHour ?? -1) - (a.targetPerHour ?? -1) || b.targetPerClear - a.targetPerClear || Number(a.key) - Number(b.key));
+    (b.targetPerHour ?? -1) - (a.targetPerHour ?? -1) ||
+    (b.targetPerClear ?? -1) - (a.targetPerClear ?? -1) || Number(a.key) - Number(b.key));
   const best = rows.find(r => r.availabilityRank === 0 && r.targetPerHour !== 0);
   const notes = ['击败' + unlock.monsterName + ' ' + fmt(needed) + ' 只可解锁' + chosen.pet.name + '。' +
     (!chosen.unlocked && count != null && count < needed ? '还差 ' + fmt(needed-count) + ' 只。' : '')];
@@ -98,7 +112,13 @@ function petPlan(now, data, stages, observed, projected, requested, route, minRu
     notes.push(best.targetPerHour == null ? '暂以每轮目标怪数量选图，取得本关计时后再比较每小时效率。' :
       '按每小时目标怪击杀数推荐；同配置有足够击杀实测时优先用实测，其他有计时的关用怪池和通关秒数推算。');
   } else view.xpPick = rows.find(r => r.reason)?.reason || '已验证可刷的关卡暂无有效路线';
-  notes.push('小怪占比是目标怪在随机怪池中的权重。每轮按基础波数、每波怪数及同种关底首领估算。');
+  if (chosen.unlocked === false && count != null && count >= needed) {
+    view.xpPick = '击杀目标已完成';
+    view.petPickKey = null;
+    notes.push('目标击杀数已达到要求，可在游戏宠物界面解锁。');
+  }
+  notes.push('小怪占比是目标怪在随机怪池中的权重。每轮按' + (adjustedCounts ? '当前配置的有效波数' : '基础波数') +
+    '、每波怪数及同种关底首领估算；击杀实测包含失败和重开的时间。');
   const event = data.petEvents?.[unlock.eventKey];
   if (event) {
     const end = new Date(event.endUtc).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false});
